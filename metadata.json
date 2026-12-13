@@ -1,0 +1,8 @@
+{
+  "name": "ClearCut Studio",
+  "description": "Precision browser-based photo background remover with non-destructive edge matting, magic wand refinement, and custom studio backdrops.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
