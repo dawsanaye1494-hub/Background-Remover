@@ -131,6 +131,7 @@ export default function App() {
           downloadBlob: pngBlob,
         });
       } catch (err) {
+        setPreviewSourceUrl(null);
         setErrorMessage(
           err instanceof Error ? err.message : 'Unable to remove background from this photo.'
         );
@@ -313,6 +314,7 @@ export default function App() {
                 <div className="w-full max-w-xs bg-[#14171D]/95 border border-zinc-800 rounded-xl p-5 space-y-3 shadow-2xl">
                   <div className="w-7 h-7 border-2 border-zinc-700 border-t-blue-500 rounded-full animate-spin mx-auto" />
                   <p className="text-sm font-medium text-white">{progressText}</p>
+                  <p className="text-xs font-mono-tabular text-zinc-400">{progressPct}%</p>
                   <div className="w-full h-1.5 bg-zinc-800 rounded-full overflow-hidden">
                     <div
                       className="h-full bg-blue-500 transition-all duration-200"

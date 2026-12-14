@@ -25,6 +25,16 @@ export default defineConfig(() => {
           if (fs.existsSync(distDir) && fs.existsSync(srcAssets)) {
             fs.cpSync(srcAssets, distAssets, {recursive: true, force: true});
           }
+          // @imgly/background-removal loads its wasm dynamically via wasmPaths;
+          // remove the unused 23MB Vite-emitted jsep wasm copy to keep dist compact.
+          const builtAssetsDir = path.resolve(distDir, 'assets');
+          if (fs.existsSync(builtAssetsDir)) {
+            for (const file of fs.readdirSync(builtAssetsDir)) {
+              if (file.startsWith('ort-wasm-') && file.endsWith('.wasm')) {
+                fs.rmSync(path.join(builtAssetsDir, file), {force: true});
+              }
+            }
+          }
         },
       },
     ],
