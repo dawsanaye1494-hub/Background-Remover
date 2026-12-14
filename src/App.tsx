@@ -237,7 +237,7 @@ export default function App() {
         onTriggerUpload={() => fileInputRef.current?.click()}
       />
 
-      <main className="flex-1 flex flex-col items-center justify-center px-6 py-10 relative">
+      <main className="flex-1 flex flex-col items-center justify-center px-6 py-6 relative">
         {!result && !isProcessing && (
           <div className="w-full max-w-3xl mx-auto space-y-8">
             <div className="border border-dashed border-zinc-700 hover:border-blue-500/70 bg-[#12141A] rounded-2xl p-8 md:p-12 text-center transition-colors">
@@ -371,7 +371,7 @@ export default function App() {
                 src={showOriginal ? result.originalUrl : result.cutoutUrl}
                 alt={showOriginal ? 'Original photo' : 'Background removed preview'}
                 referrerPolicy="no-referrer"
-                className="block max-w-full max-h-[58vh] w-auto h-auto object-contain"
+                className="block max-w-full max-h-[min(52vh,540px)] w-auto h-auto object-contain"
               />
             </div>
 

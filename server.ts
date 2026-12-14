@@ -12,6 +12,14 @@ const IMGLY_CDN_BASE =
 app.disable('x-powered-by');
 app.set('trust proxy', true);
 
+// Enable crossOriginIsolated for multi-threaded ONNX WebAssembly without blocking fonts/CDN assets
+app.use((_req, res, next) => {
+  res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
+  res.setHeader('Cross-Origin-Embedder-Policy', 'credentialless');
+  res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+  next();
+});
+
 app.get('/healthz', (_req, res) => {
   res.status(200).json({ status: 'ok' });
 });
