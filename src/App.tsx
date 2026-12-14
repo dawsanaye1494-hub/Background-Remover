@@ -1,40 +1,97 @@
-import { Download, RotateCcw, Upload } from 'lucide-react';
-import { useCallback, useEffect, useRef, useState, type DragEvent } from 'react';
+import {
+  Download,
+  Eraser,
+  Eye,
+  Paintbrush,
+  Redo2,
+  RotateCcw,
+  Undo2,
+  Upload,
+} from 'lucide-react';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type DragEvent,
+  type PointerEvent,
+} from 'react';
 import { TopBar } from './components/TopBar';
 import { SAMPLE_PHOTOS } from './data/samples';
 import {
+  composeFinalCanvas,
   exportCutoutBlob,
   loadImageElement,
+  paintBrushMask,
   refineAlphaMask,
 } from './utils/imageProcessing';
 import { runBackgroundRemoval } from './utils/removalEngine';
 
-interface ProcessedResult {
+type BrushMode = 'none' | 'remove' | 'recover';
+
+interface EditedCutout {
   name: string;
   width: number;
   height: number;
   originalUrl: string;
-  cutoutUrl: string;
-  downloadBlob: Blob;
+  originalData: ImageData;
+  baseMask: Uint8ClampedArray;
+  history: Uint8ClampedArray[];
+  historyIndex: number;
 }
+
+const MAX_HISTORY = 30;
+
+const DEFAULT_REFINEMENT = {
+  feather: 1,
+  edgeShift: 0,
+  decontaminate: true,
+  shadowEnabled: false,
+  shadowBlur: 0,
+  shadowOpacity: 0,
+  shadowOffsetY: 0,
+};
+
+const DEFAULT_BG = {
+  type: 'transparent' as const,
+  color: '#FFFFFF',
+  gradientId: 'cobalt-studio',
+  blurAmount: 0,
+  imageUrl: null,
+};
 
 export default function App() {
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const canvasRef = useRef<HTMLCanvasElement>(null);
 
   const [isProcessing, setIsProcessing] = useState(false);
+  const [isExporting, setIsExporting] = useState(false);
   const [progressText, setProgressText] = useState('Removing background...');
   const [progressPct, setProgressPct] = useState(0);
   const [previewSourceUrl, setPreviewSourceUrl] = useState<string | null>(null);
-  const [result, setResult] = useState<ProcessedResult | null>(null);
+  const [result, setResult] = useState<EditedCutout | null>(null);
+
+  const [brushMode, setBrushMode] = useState<BrushMode>('none');
+  const [brushSize, setBrushSize] = useState(32);
   const [showOriginal, setShowOriginal] = useState(false);
   const [isDragOver, setIsDragOver] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
-  // Revoke previous object URLs cleanly
-  const clearUrls = useCallback((res: ProcessedResult | null, previewUrl: string | null) => {
-    if (res) {
-      if (res.originalUrl.startsWith('blob:')) URL.revokeObjectURL(res.originalUrl);
-      if (res.cutoutUrl.startsWith('blob:')) URL.revokeObjectURL(res.cutoutUrl);
+  const [cursorInfo, setCursorInfo] = useState<{
+    visible: boolean;
+    clientX: number;
+    clientY: number;
+    displayScale: number;
+  }>({ visible: false, clientX: 0, clientY: 0, displayScale: 1 });
+
+  const workingMaskRef = useRef<Uint8ClampedArray | null>(null);
+  const lastPointRef = useRef<{ x: number; y: number } | null>(null);
+  const isPaintingRef = useRef(false);
+
+  const clearUrls = useCallback((res: EditedCutout | null, previewUrl: string | null) => {
+    if (res && res.originalUrl.startsWith('blob:')) {
+      URL.revokeObjectURL(res.originalUrl);
     }
     if (previewUrl && previewUrl.startsWith('blob:') && previewUrl !== res?.originalUrl) {
       URL.revokeObjectURL(previewUrl);
@@ -48,99 +105,65 @@ export default function App() {
     });
     setPreviewSourceUrl(null);
     setShowOriginal(false);
+    setBrushMode('none');
     setErrorMessage(null);
     setIsProcessing(false);
     setProgressPct(0);
   }, [clearUrls, previewSourceUrl]);
 
-  const processImage = useCallback(
-    async (sourceUrl: string, fileName: string) => {
-      setErrorMessage(null);
-      setShowOriginal(false);
-      setIsProcessing(true);
-      setProgressText('Preparing photo...');
-      setProgressPct(8);
-      setPreviewSourceUrl(sourceUrl);
+  const processImage = useCallback(async (sourceUrl: string, fileName: string) => {
+    setErrorMessage(null);
+    setShowOriginal(false);
+    setBrushMode('none');
+    setIsProcessing(true);
+    setProgressText('Preparing photo...');
+    setProgressPct(8);
+    setPreviewSourceUrl(sourceUrl);
 
-      setResult((prev) => {
-        if (prev) {
-          if (prev.originalUrl.startsWith('blob:') && prev.originalUrl !== sourceUrl) {
-            URL.revokeObjectURL(prev.originalUrl);
-          }
-          if (prev.cutoutUrl.startsWith('blob:')) {
-            URL.revokeObjectURL(prev.cutoutUrl);
-          }
-        }
-        return null;
-      });
-
-      try {
-        const removal = await runBackgroundRemoval(
-          sourceUrl,
-          'neural',
-          'isnet_quint8',
-          (stage, pct) => {
-            setProgressText(stage);
-            setProgressPct(pct);
-          }
-        );
-
-        const refinedMask = refineAlphaMask(
-          removal.baseMask,
-          removal.width,
-          removal.height,
-          1,
-          0
-        );
-
-        const defaultRefinement = {
-          feather: 1,
-          edgeShift: 0,
-          decontaminate: true,
-          shadowEnabled: false,
-          shadowBlur: 0,
-          shadowOpacity: 0,
-          shadowOffsetY: 0,
-        };
-
-        const defaultBg = {
-          type: 'transparent' as const,
-          color: '#FFFFFF',
-          gradientId: 'cobalt-studio',
-          blurAmount: 0,
-          imageUrl: null,
-        };
-
-        const pngBlob = await exportCutoutBlob(
-          removal.originalData,
-          refinedMask,
-          defaultBg,
-          defaultRefinement,
-          null,
-          { format: 'image/png', quality: 1, preset: 'original' }
-        );
-
-        const cutoutUrl = URL.createObjectURL(pngBlob);
-
-        setResult({
-          name: fileName,
-          width: removal.width,
-          height: removal.height,
-          originalUrl: sourceUrl,
-          cutoutUrl,
-          downloadBlob: pngBlob,
-        });
-      } catch (err) {
-        setPreviewSourceUrl(null);
-        setErrorMessage(
-          err instanceof Error ? err.message : 'Unable to remove background from this photo.'
-        );
-      } finally {
-        setIsProcessing(false);
+    setResult((prev) => {
+      if (prev && prev.originalUrl.startsWith('blob:') && prev.originalUrl !== sourceUrl) {
+        URL.revokeObjectURL(prev.originalUrl);
       }
-    },
-    []
-  );
+      return null;
+    });
+
+    try {
+      const removal = await runBackgroundRemoval(
+        sourceUrl,
+        'neural',
+        'isnet_quint8',
+        (stage, pct) => {
+          setProgressText(stage);
+          setProgressPct(pct);
+        }
+      );
+
+      const initialMask = new Uint8ClampedArray(removal.baseMask);
+      const suggestedBrush = Math.max(
+        10,
+        Math.min(120, Math.round(Math.max(removal.width, removal.height) * 0.04))
+      );
+      setBrushSize(suggestedBrush);
+
+      setResult({
+        name: fileName,
+        width: removal.width,
+        height: removal.height,
+        originalUrl: sourceUrl,
+        originalData: removal.originalData,
+        baseMask: removal.baseMask,
+        history: [initialMask],
+        historyIndex: 0,
+      });
+    } catch (err) {
+      setPreviewSourceUrl(null);
+      setErrorMessage(
+        err instanceof Error ? err.message : 'Unable to remove background from this photo.'
+      );
+    } finally {
+      setIsProcessing(false);
+    }
+  }, []);
 
   const handleFile = useCallback(
     async (file: File) => {
@@ -181,17 +204,233 @@ export default function App() {
     return () => window.removeEventListener('paste', onPaste);
   }, [handleFile]);
 
-  const handleDownload = () => {
-    if (!result) return;
-    const baseName = result.name.replace(/\.[^.]+$/, '');
-    const url = URL.createObjectURL(result.downloadBlob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = `${baseName}-no-bg.png`;
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    URL.revokeObjectURL(url);
+  const refinedMask = useMemo(() => {
+    if (!result) return null;
+    return refineAlphaMask(result.baseMask, result.width, result.height, 1, 0);
+  }, [result]);
+
+  // Render preview canvas whenever cutout or view mode changes
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas || !result || !refinedMask || isProcessing) return;
+    composeFinalCanvas(
+      canvas,
+      result.originalData,
+      refinedMask,
+      DEFAULT_BG,
+      DEFAULT_REFINEMENT,
+      null,
+      showOriginal ? 'original' : 'cutout'
+    );
+  }, [result, refinedMask, showOriginal, isProcessing]);
+
+  const commitMask = useCallback((nextMask: Uint8ClampedArray) => {
+    setResult((prev) => {
+      if (!prev) return prev;
+      const sliced = prev.history.slice(0, prev.historyIndex + 1);
+      const nextHistory = [...sliced, new Uint8ClampedArray(nextMask)].slice(-MAX_HISTORY);
+      return {
+        ...prev,
+        baseMask: nextMask,
+        history: nextHistory,
+        historyIndex: nextHistory.length - 1,
+      };
+    });
+  }, []);
+
+  const handleUndo = useCallback(() => {
+    setResult((prev) => {
+      if (!prev || prev.historyIndex <= 0) return prev;
+      const nextIndex = prev.historyIndex - 1;
+      return {
+        ...prev,
+        baseMask: new Uint8ClampedArray(prev.history[nextIndex]),
+        historyIndex: nextIndex,
+      };
+    });
+  }, []);
+
+  const handleRedo = useCallback(() => {
+    setResult((prev) => {
+      if (!prev || prev.historyIndex >= prev.history.length - 1) return prev;
+      const nextIndex = prev.historyIndex + 1;
+      return {
+        ...prev,
+        baseMask: new Uint8ClampedArray(prev.history[nextIndex]),
+        historyIndex: nextIndex,
+      };
+    });
+  }, []);
+
+  const handleResetEdits = useCallback(() => {
+    setResult((prev) => {
+      if (!prev || prev.history.length === 0) return prev;
+      const initial = new Uint8ClampedArray(prev.history[0]);
+      return {
+        ...prev,
+        baseMask: initial,
+        history: [initial],
+        historyIndex: 0,
+      };
+    });
+  }, []);
+
+  const maxBrushPx = result ? Math.max(120, Math.round(Math.max(result.width, result.height) * 0.16)) : 140;
+
+  // Keyboard shortcuts for Undo, Redo, and Brush resizing
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z' && !e.shiftKey) {
+        e.preventDefault();
+        handleUndo();
+      } else if (
+        (e.ctrlKey || e.metaKey) &&
+        (e.key.toLowerCase() === 'y' || (e.shiftKey && e.key.toLowerCase() === 'z'))
+      ) {
+        e.preventDefault();
+        handleRedo();
+      } else if (e.key === '[') {
+        setBrushSize((s) => Math.max(4, s - 6));
+      } else if (e.key === ']') {
+        setBrushSize((s) => Math.min(maxBrushPx, s + 6));
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [handleUndo, handleRedo, maxBrushPx]);
+
+  const getCanvasCoords = useCallback(
+    (clientX: number, clientY: number) => {
+      const canvas = canvasRef.current;
+      if (!canvas || !result) return null;
+      const rect = canvas.getBoundingClientRect();
+      if (rect.width === 0 || rect.height === 0) return null;
+      return {
+        x: ((clientX - rect.left) / rect.width) * result.width,
+        y: ((clientY - rect.top) / rect.height) * result.height,
+        displayScale: rect.width / result.width,
+      };
+    },
+    [result]
+  );
+
+  const renderLiveStroke = useCallback(
+    (liveMask: Uint8ClampedArray) => {
+      const canvas = canvasRef.current;
+      if (!canvas || !result) return;
+      composeFinalCanvas(
+        canvas,
+        result.originalData,
+        liveMask,
+        DEFAULT_BG,
+        { ...DEFAULT_REFINEMENT, decontaminate: false },
+        null,
+        'cutout'
+      );
+    },
+    [result]
+  );
+
+  const handleCanvasPointerDown = (e: PointerEvent<HTMLCanvasElement>) => {
+    if (!result || brushMode === 'none' || showOriginal) return;
+    const coords = getCanvasCoords(e.clientX, e.clientY);
+    if (!coords) return;
+
+    e.currentTarget.setPointerCapture(e.pointerId);
+    isPaintingRef.current = true;
+    const cloned = new Uint8ClampedArray(result.baseMask);
+    workingMaskRef.current = cloned;
+    lastPointRef.current = { x: coords.x, y: coords.y };
+
+    paintBrushMask(
+      cloned,
+      result.width,
+      result.height,
+      coords.x,
+      coords.y,
+      coords.x,
+      coords.y,
+      brushSize / 2,
+      0.78,
+      brushMode === 'remove'
+    );
+    renderLiveStroke(cloned);
+  };
+
+  const handleCanvasPointerMove = (e: PointerEvent<HTMLCanvasElement>) => {
+    const coords = getCanvasCoords(e.clientX, e.clientY);
+    if (coords && brushMode !== 'none' && !showOriginal) {
+      setCursorInfo({
+        visible: true,
+        clientX: e.clientX,
+        clientY: e.clientY,
+        displayScale: coords.displayScale,
+      });
+    } else if (cursorInfo.visible) {
+      setCursorInfo((p) => ({ ...p, visible: false }));
+    }
+
+    if (
+      isPaintingRef.current &&
+      workingMaskRef.current &&
+      lastPointRef.current &&
+      result &&
+      coords
+    ) {
+      paintBrushMask(
+        workingMaskRef.current,
+        result.width,
+        result.height,
+        lastPointRef.current.x,
+        lastPointRef.current.y,
+        coords.x,
+        coords.y,
+        brushSize / 2,
+        0.78,
+        brushMode === 'remove'
+      );
+      lastPointRef.current = { x: coords.x, y: coords.y };
+      renderLiveStroke(workingMaskRef.current);
+    }
+  };
+
+  const handleCanvasPointerUp = () => {
+    if (isPaintingRef.current && workingMaskRef.current) {
+      isPaintingRef.current = false;
+      lastPointRef.current = null;
+      const finalMask = workingMaskRef.current;
+      workingMaskRef.current = null;
+      commitMask(finalMask);
+    }
+  };
+
+  const handleDownload = async () => {
+    if (!result || !refinedMask) return;
+    setIsExporting(true);
+    try {
+      const pngBlob = await exportCutoutBlob(
+        result.originalData,
+        refinedMask,
+        DEFAULT_BG,
+        DEFAULT_REFINEMENT,
+        null,
+        { format: 'image/png', quality: 1, preset: 'original' }
+      );
+      const baseName = result.name.replace(/\.[^.]+$/, '');
+      const url = URL.createObjectURL(pngBlob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `${baseName}-no-bg.png`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(url);
+    } finally {
+      setIsExporting(false);
+    }
   };
 
   const handleDrop = (e: DragEvent<HTMLDivElement>) => {
@@ -202,6 +441,9 @@ export default function App() {
       void handleFile(file);
     }
   };
+
+  const canUndo = Boolean(result && result.historyIndex > 0);
+  const canRedo = Boolean(result && result.historyIndex < result.history.length - 1);
 
   return (
     <div
@@ -328,8 +570,9 @@ export default function App() {
         )}
 
         {result && !isProcessing && (
-          <div className="w-full max-w-3xl mx-auto flex flex-col items-center gap-6">
-            <div className="w-full flex items-center justify-between gap-4">
+          <div className="w-full max-w-4xl mx-auto flex flex-col items-center gap-4">
+            {/* Top info & Brush mode bar */}
+            <div className="w-full flex flex-wrap items-center justify-between gap-3">
               <div className="text-xs text-zinc-400 truncate">
                 <span className="text-zinc-200 font-medium">{result.name}</span>
                 <span aria-hidden="true" className="mx-2">
@@ -340,49 +583,160 @@ export default function App() {
                 </span>
               </div>
 
-              <div className="flex items-center gap-1 p-1 bg-zinc-900 rounded-lg border border-zinc-800 shrink-0">
+              <div className="flex flex-wrap items-center gap-2">
+                {/* Mode selector: Preview / Remove Brush / Recover Brush */}
+                <div className="flex items-center gap-1 p-1 bg-zinc-900 rounded-lg border border-zinc-800">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setBrushMode('none');
+                      setShowOriginal(false);
+                    }}
+                    className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap ${
+                      brushMode === 'none' && !showOriginal
+                        ? 'bg-zinc-800 text-white'
+                        : 'text-zinc-400 hover:text-zinc-200'
+                    }`}
+                  >
+                    Preview
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setBrushMode('remove');
+                      setShowOriginal(false);
+                    }}
+                    className={`flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap ${
+                      brushMode === 'remove' && !showOriginal
+                        ? 'bg-red-500/20 text-red-200 border border-red-500/40'
+                        : 'text-zinc-400 hover:text-zinc-200 border border-transparent'
+                    }`}
+                  >
+                    <Eraser className="w-3.5 h-3.5" />
+                    Remove
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setBrushMode('recover');
+                      setShowOriginal(false);
+                    }}
+                    className={`flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap ${
+                      brushMode === 'recover' && !showOriginal
+                        ? 'bg-blue-500/20 text-blue-200 border border-blue-500/40'
+                        : 'text-zinc-400 hover:text-zinc-200 border border-transparent'
+                    }`}
+                  >
+                    <Paintbrush className="w-3.5 h-3.5" />
+                    Recover
+                  </button>
+                </div>
+
+                {/* Compare original toggle */}
                 <button
                   type="button"
-                  onClick={() => setShowOriginal(false)}
-                  className={`px-3 py-1 text-xs font-medium rounded-md transition-colors cursor-pointer ${
-                    !showOriginal ? 'bg-zinc-800 text-white' : 'text-zinc-400 hover:text-zinc-200'
+                  onClick={() => setShowOriginal((v) => !v)}
+                  className={`flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border transition-colors cursor-pointer whitespace-nowrap ${
+                    showOriginal
+                      ? 'bg-zinc-800 border-zinc-600 text-white'
+                      : 'bg-zinc-900 border-zinc-800 text-zinc-400 hover:text-zinc-200'
                   }`}
                 >
-                  Removed
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setShowOriginal(true)}
-                  className={`px-3 py-1 text-xs font-medium rounded-md transition-colors cursor-pointer ${
-                    showOriginal ? 'bg-zinc-800 text-white' : 'text-zinc-400 hover:text-zinc-200'
-                  }`}
-                >
+                  <Eye className="w-3.5 h-3.5" />
                   Original
                 </button>
               </div>
             </div>
 
+            {/* Compact Brush Controls (only shown when Remove or Recover brush is active) */}
+            {brushMode !== 'none' && !showOriginal && (
+              <div className="w-full px-4 py-2.5 bg-[#12141A] border border-zinc-800 rounded-xl flex flex-wrap items-center justify-between gap-4">
+                <div className="flex items-center gap-3 flex-1 min-w-[200px] max-w-xs">
+                  <span className="text-xs font-medium text-zinc-300 whitespace-nowrap">
+                    Brush Size
+                  </span>
+                  <input
+                    type="range"
+                    min={4}
+                    max={maxBrushPx}
+                    value={brushSize}
+                    onChange={(e) => setBrushSize(Number(e.target.value))}
+                    className="studio-slider flex-1"
+                    aria-label="Brush size"
+                  />
+                  <span className="font-mono-tabular text-xs text-zinc-400 w-12 text-right">
+                    {brushSize} px
+                  </span>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={!canUndo}
+                    onClick={handleUndo}
+                    title="Undo (Ctrl+Z)"
+                    className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-zinc-200 disabled:opacity-35 disabled:pointer-events-none transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    <Undo2 className="w-3.5 h-3.5" />
+                    Undo
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!canRedo}
+                    onClick={handleRedo}
+                    title="Redo (Ctrl+Y)"
+                    className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-zinc-200 disabled:opacity-35 disabled:pointer-events-none transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    <Redo2 className="w-3.5 h-3.5" />
+                    Redo
+                  </button>
+                  {canUndo && (
+                    <button
+                      type="button"
+                      onClick={handleResetEdits}
+                      className="px-2.5 py-1.5 rounded-lg text-xs font-medium text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800 transition-colors cursor-pointer whitespace-nowrap"
+                    >
+                      Reset Brush
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {/* Interactive Cutout Canvas */}
             <div
-              className={`rounded-xl overflow-hidden border border-zinc-800 shadow-2xl flex items-center justify-center ${
+              className={`rounded-xl overflow-hidden border border-zinc-800 shadow-2xl flex items-center justify-center select-none ${
                 showOriginal ? 'bg-zinc-950' : 'checkerboard-canvas'
               }`}
             >
-              <img
-                src={showOriginal ? result.originalUrl : result.cutoutUrl}
-                alt={showOriginal ? 'Original photo' : 'Background removed preview'}
-                referrerPolicy="no-referrer"
-                className="block max-w-full max-h-[min(52vh,540px)] w-auto h-auto object-contain"
+              <canvas
+                ref={canvasRef}
+                onPointerDown={handleCanvasPointerDown}
+                onPointerMove={handleCanvasPointerMove}
+                onPointerUp={handleCanvasPointerUp}
+                onPointerCancel={handleCanvasPointerUp}
+                onPointerLeave={() => {
+                  setCursorInfo((p) => ({ ...p, visible: false }));
+                }}
+                style={{
+                  touchAction: brushMode !== 'none' && !showOriginal ? 'none' : 'auto',
+                }}
+                className={`block max-w-full max-h-[min(50vh,520px)] w-auto h-auto ${
+                  brushMode !== 'none' && !showOriginal ? 'cursor-none' : 'cursor-default'
+                }`}
               />
             </div>
 
-            <div className="flex flex-wrap items-center justify-center gap-3">
+            {/* Bottom Actions */}
+            <div className="flex flex-wrap items-center justify-center gap-3 pt-1">
               <button
                 type="button"
-                onClick={handleDownload}
-                className="flex items-center gap-2 px-6 py-3 rounded-lg text-sm font-medium bg-blue-600 hover:bg-blue-500 active:bg-blue-700 text-white transition-colors cursor-pointer whitespace-nowrap"
+                disabled={isExporting}
+                onClick={() => void handleDownload()}
+                className="flex items-center gap-2 px-6 py-3 rounded-lg text-sm font-medium bg-blue-600 hover:bg-blue-500 active:bg-blue-700 text-white disabled:opacity-50 transition-colors cursor-pointer whitespace-nowrap"
               >
                 <Download className="w-4 h-4" />
-                Download PNG
+                {isExporting ? 'Preparing PNG...' : 'Download PNG'}
               </button>
 
               <button
@@ -408,6 +762,21 @@ export default function App() {
           </div>
         )}
       </main>
+
+      {/* Live Brush Cursor Ring */}
+      {cursorInfo.visible && result && brushMode !== 'none' && !showOriginal && (
+        <div
+          className="fixed pointer-events-none z-50 rounded-full border border-white shadow-[0_0_0_1px_rgba(0,0,0,0.65)] -translate-x-1/2 -translate-y-1/2"
+          style={{
+            left: cursorInfo.clientX,
+            top: cursorInfo.clientY,
+            width: Math.max(6, brushSize * cursorInfo.displayScale),
+            height: Math.max(6, brushSize * cursorInfo.displayScale),
+            backgroundColor:
+              brushMode === 'remove' ? 'rgba(239, 68, 68, 0.18)' : 'rgba(59, 130, 246, 0.18)',
+          }}
+        />
+      )}
     </div>
   );
 }
